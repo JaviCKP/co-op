@@ -1419,7 +1419,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.8+6fbe19ecec" : "dev";
+var BUILD = true ? "2.0.8+05be22bd9d" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
@@ -1668,7 +1668,8 @@ async function ensureDaemon(repo, options) {
     if (failed && !found) return null;
     if (!starting) continue;
     if (found?.origin === "start" && found.build === BUILD && found.settings && found.state.pid !== before && !await outdated(found)) return found.state;
-    const settled = found ? found.build !== BUILD || found.settings !== "" : Date.now() - spawnedAt > 1e3;
+    const coming = child?.exitCode === null && child.signalCode === null;
+    const settled = found ? found.build !== BUILD || found.settings !== "" : !coming && Date.now() - spawnedAt > 1e3;
     if (!settled || respawns >= MAX_RESPAWNS) continue;
     if (found) await request(found.state, "POST", "/stop", void 0, 300).catch(() => null);
     child = spawnDaemon(repo, script, options.origin);
@@ -2839,14 +2840,14 @@ var LocalGraph = class _LocalGraph {
       const to = next?.of ? this.graph.qualified(path, this.graph.file(path)?.imports ?? [], next.of) : at;
       if (!symbol?.result || !next || !to) return false;
       via.push({ path, name: declaration, result: symbol.result });
-      const value = { folder: to, name: next.name, many: next.many };
+      const value = { folder: to, name: next.name, many: next.many, channel: next.channel };
       [type, returns] = symbol.kind === "function" || symbol.kind === "method" ? [null, value] : [value, null];
       return true;
     };
     if (held && !enter(folder, name)) return;
     for (const step of steps.slice(0, -1)) {
       if (step === "()") [type, returns] = [returns, null];
-      else if (step === "[]") type = type?.many ? { ...type, many: false } : null;
+      else if (step === "[]" || step === "<-") type = type?.many && (step === "<-" ? type.channel : !type.channel) ? { folder: type.folder, name: type.name, many: false } : null;
       else if (!type || type.many || !enter(type.folder, `${type.name}.${step}`)) return;
       if (!type && !returns) return;
     }
@@ -5571,11 +5572,23 @@ async function restack(checkout, onto, force, whose, last = /* @__PURE__ */ new 
     const whole = commit2 && (await gitResult(repo.root, ["rev-parse", `${commit2}^{tree}`])).stdout.trim();
     return whole ? { tree: whole, joined: joined3 } : null;
   };
+  const stopTwice = async (ours2, tree2, base2, conflicts = []) => {
+    const twice = [];
+    const silent = [...waits].flatMap(([path, { user }]) => conflicts.some((conflict) => conflict.path === path) ? [] : [{ path, user }]);
+    for await (const file of readTogether(repo.root, [ours2, theirs, tree2, fork], silent)) {
+      const [mine, main2, now, atFork] = await Promise.all([ours2, theirs, tree2, fork].map((commit2) => fileAt(repo.root, commit2, file.path)));
+      if (mine == null || main2 == null || now == null) continue;
+      if (putTwice(atFork ?? null, main2, now, (await gitResult(repo.root, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-color", "--histogram", "-U0", ours2, tree2, "--", file.path])).stdout)) twice.push(file);
+    }
+    const names = twice.map(({ path }) => path);
+    return twice.length ? result({ status: "conflicts", files, conflicts: names.map((path) => ({ path, count: 0 })), missing: twice, fork: base2, error: `git would put lines that this branch and ${name} both have there twice, without a conflict: ${names.join(", ")}` }) : null;
+  };
   if (landed.length === 0 && !partly && back.length < known.length) {
     const others2 = [...new Set(known.map((item) => item.user))].join(", ");
-    if (taken2.length) return result({ status: "waiting", files, error: `none of the work this branch shares with ${others2} is on ${name} yet` });
     const plain2 = await gitResult(repo.root, ["merge-tree", "--write-tree", head, theirs], { timeoutMs: 6e4 });
-    const conflicts = plain2.code === 1 ? await conflictsIn(plain2.stdout, plain2.stdout.split("\n")[0]?.trim() ?? "") : [];
+    const tree2 = plain2.stdout.split("\n")[0]?.trim() ?? "";
+    const conflicts = plain2.code === 1 ? await conflictsIn(plain2.stdout, tree2) : [];
+    if (taken2.length) return tree2 && await stopTwice(head, tree2, fork, conflicts) || result({ status: "waiting", files, error: `none of the work this branch shares with ${others2} is on ${name} yet` });
     return result({ status: "waiting", files, conflicts, error: `this branch waits for nobody: ${others2} built on it, and none of that is on ${name} yet` });
   }
   const base = await commitWithFiles(repo.root, fork, bases, `coop: merge base of ${branch} and ${name}`, join9(stateDir(repo), "restack.index"));
@@ -5594,17 +5607,16 @@ async function restack(checkout, onto, force, whose, last = /* @__PURE__ */ new 
     if (!whole) return result({ status: "conflicts", files, conflicts, missing: missing.filter((file) => conflicted.includes(file.path)), fork: base, error: `${name} does not merge into ${branch} even on top of the shared versions` });
     ({ tree, joined: joined2 } = whole);
   } else if (merged.code !== 0 || !/^[0-9a-f]{40,64}$/.test(tree)) return refuse(`git merge-tree failed: ${(merged.stderr || merged.stdout).trim().split("\n")[0] ?? "no output"}`, { onto: name, files });
-  const twice = [];
+  const stop2 = await stopTwice(ours, tree, base);
+  if (stop2) return stop2;
   const merges = /* @__PURE__ */ new Set([...bases.keys(), ...others.keys(), ...waits.keys(), ...joined2.map((file) => file.path)]);
   for await (const { path } of readTogether(repo.root, [ours, theirs, tree, fork], [...merges].map((path2) => ({ path: path2 })))) {
     const [mine, main2, now, atFork] = [await fileAt(repo.root, ours, path), await fileAt(repo.root, theirs, path), await fileAt(repo.root, tree, path), await fileAt(repo.root, fork, path)];
     const from = mergedFrom.get(path);
     if (from && now === null && mine === null && main2 !== null && !carried.has(path) && files.some((file) => file.landed && file.user === from.user)) noteUndone(path, from.user, false);
     if (now === null || mine === null || main2 === null) continue;
-    const waiting3 = waits.get(path);
-    if (waiting3 && putTwice(atFork, main2, now, (await gitResult(repo.root, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-color", "--histogram", "-U0", ours, tree, "--", path])).stdout)) twice.push({ path, user: waiting3.user });
     const lost = async (side, other2, steps) => from !== void 0 && (await lostInMerge(atFork, from.previous, from.version, side, other2, now, async () => (await gitResult(repo.root, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-color", "-U0", base, tree, "--", path])).stdout, steps)).length > 0;
-    const [his, used] = [waiting3 ?? from, bases.has(path) ? bases.get(path) : atFork];
+    const [his, used] = [waits.get(path) ?? from, bases.has(path) ? bases.get(path) : atFork];
     const back2 = his && cameBack(used, his.version, mine, main2, now);
     if (back2 && !lacks2(atFork, main2, now)) undone.splice(0, undone.length, ...undone.filter((file) => file.path !== path));
     if (back2) noteUndone(path, his.user, true);
@@ -5618,7 +5630,6 @@ async function restack(checkout, onto, force, whose, last = /* @__PURE__ */ new 
     const [asIs, asRecorded] = [await mergeFile(mine, used ?? "", main2), await mergeFile(await fileAt(repo.root, head, path) ?? "", other.text, main2)];
     if (asIs.merged !== asRecorded.merged) noteUndone(path, other.user, true, other.given);
   }
-  if (twice.length) return result({ status: "conflicts", files, conflicts: twice.map(({ path }) => ({ path, count: 0 })), missing: twice, fork: base, error: `git would put lines that this branch and ${name} both have there twice, without a conflict: ${twice.map(({ path }) => path).join(", ")}` });
   const theirNames = [...new Set(files.filter((file) => file.landed || file.back || bases.has(file.path)).map((file) => file.user))].join(", ");
   const message = `Merge ${name} into ${branch}
 
@@ -6311,7 +6322,7 @@ async function runDaemon(repo, origin) {
       const look2 = lookAtHead();
       const asked2 = treeStatus(repo.root);
       const refs = branchRefs(repo.root);
-      const [{ branch, rebasing, head: at, untracked, state: state2 }, trunk] = await Promise.all([asked2, trunkOf(repo.root, asked2.then((status3) => status3.head), refs)]);
+      const [{ branch, rebasing, head: at, untracked: listed2, state: state2 }, trunk] = await Promise.all([asked2, trunkOf(repo.root, asked2.then((status3) => status3.head), refs)]);
       const fork = trunk?.base ?? null;
       head = at;
       if (!isDetached(branch)) await stack.arrive(branch);
@@ -6337,6 +6348,8 @@ ${state2}`;
       const moved = trunk?.tip && trunk.tip !== fork ? trunk.tip : null;
       const tracked = known || !base ? { files: [], gone: [], added: [] } : await changedFiles(repo.root, base);
       if (base && !known && !tracked) throw new Error("git diff failed");
+      const later = tracked?.gone.some((path) => !ownGone.has(path)) ? await treeStatus(repo.root) : null;
+      const untracked = later?.untracked ?? listed2;
       const unlanded = moved && tracked?.files.length ? await changedFiles(repo.root, moved, tracked.files) : null;
       const away = known?.away ?? unlanded?.added.filter((path) => tracked?.files.includes(path) && !tracked.added.includes(path)) ?? [];
       const taken2 = stack.adopted(branch);
@@ -6360,7 +6373,7 @@ ${state2}`;
       wasCut = cut;
       const { hunks: read2, complete } = known ? { hunks: known.hunks, complete: true } : base ? await fileHunks(repo.root, base, files) : { hunks: /* @__PURE__ */ new Map(), complete: true };
       if (!known) await findHidden([...recorded, ...files]);
-      diffed = tracked && complete && !cut && !existsSync5(join10(repo.gitDir, "index.lock")) && indexStamp() === index ? { key: key3, files, gone, away, hunks: read2 } : null;
+      diffed = tracked && complete && !cut && (later?.state ?? state2) === state2 && !existsSync5(join10(repo.gitDir, "index.lock")) && indexStamp() === index ? { key: key3, files, gone, away, hunks: read2 } : null;
       const hunks = new Map(read2);
       if (taken2.length > 0) {
         const loose = new Set(untracked);
@@ -9817,7 +9830,8 @@ function parsePatch(patch) {
   }
   return hunks.some((hunk) => hunk.kind === "update" && (!hunk.chunks.length || hunk.chunks.some((chunk) => !chunk.lines.length))) ? null : hunks;
 }
-var plain = (text2) => text2.trim().replace(/[\u2010-\u2015\u2212]/g, "-").replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"').replace(/[\u00a0\u2002-\u200a\u202f\u205f\u3000]/g, " ");
+var typed = (text2) => text2.replace(/[\u2010-\u2015\u2212]/g, "-").replace(/[\u2018-\u201b]/g, "'").replace(/[\u201c-\u201f]/g, '"').replace(/[\u00a0\u2002-\u200a\u202f\u205f\u3000]/g, " ");
+var plain = (text2) => typed(text2.trim());
 function seek(lines, wanted, start, atEnd = false) {
   const last = lines.length - wanted.length;
   for (const same of [(text2) => text2, (text2) => text2.trimEnd(), (text2) => text2.trim(), plain]) {
@@ -9982,6 +9996,35 @@ function fromCopilot(input) {
   const content = withInserted(input, path, Number(call.insert_line), call.new_str);
   return content === null ? from : as("Write", { file_path: path, content });
 }
+function asInFile(path, old, all) {
+  let text2;
+  try {
+    text2 = readFileSync9(path, "utf8").replace(/\r\n/g, "\n");
+  } catch {
+    return old;
+  }
+  const wanted = old.replace(/\r\n/g, "\n");
+  if (!wanted || text2.includes(wanted)) return old;
+  const found = [];
+  const view2 = typed(text2);
+  const goal = typed(wanted);
+  for (let at = view2.indexOf(goal); at >= 0; at = view2.indexOf(goal, at + goal.length)) found.push(text2.slice(at, at + goal.length));
+  if (!found.length) {
+    const bare = (line) => typed(line.trimEnd());
+    const end = wanted.endsWith("\n") ? "\n" : "";
+    const rows = (end ? wanted.slice(0, -1) : wanted).split("\n").map(bare);
+    const lines = text2.split("\n");
+    const same = lines.map(bare);
+    const last = lines.length - rows.length - (end || text2.endsWith("\n") ? 1 : 0);
+    for (let at = 0; at <= last; at++) {
+      if (!rows.every((row, i) => same[at + i] === row)) continue;
+      found.push(lines.slice(at, at + rows.length).join("\n") + end);
+      at += rows.length - 1;
+    }
+  }
+  const [first] = found;
+  return first && (all || found.length === 1) && found.every((one) => one === first) && text2.split(first).length - 1 === found.length ? first : old;
+}
 function fromOpenCode(input) {
   if (input.agent !== "opencode") return input;
   const from = { ...input, agent: "copilot" };
@@ -9993,7 +10036,10 @@ function fromOpenCode(input) {
   const file = { file_path: resolve3(String(input.cwd ?? ""), call.path.replace(/^~(?=[/\\])/, homedir3())) };
   if (input.tool_name === "read") return as("Read", file);
   if (input.tool_name === "write") return as("Write", { ...file, content: call.content });
-  if (input.tool_name === "edit") return as("Edit", { ...file, old_string: call.oldString, new_string: call.newString, replace_all: call.replaceAll });
+  if (input.tool_name === "edit") {
+    const old = input.hook_event_name === "PreToolUse" && typeof call.oldString === "string" ? asInFile(file.file_path, call.oldString, call.replaceAll === true) : call.oldString;
+    return as("Edit", { ...file, old_string: old, new_string: call.newString, replace_all: call.replaceAll });
+  }
   return from;
 }
 function fromAmp(input) {
@@ -10241,12 +10287,12 @@ function parseArgs(args, valued, plain2 = [], maxRest) {
   if (maxRest !== void 0 && rest.length > maxRest) throw new Error(`unexpected argument ${rest[maxRest]} (see coop help)`);
   return { flags, rest };
 }
-async function nodeHere(typed, use = "node") {
-  typed = typed.replace(/^\.\/(?=-)/, "");
-  const given = typed.slice(0, splitNodeId(typed.replaceAll("\\", "/")).path.length);
-  const symbol = typed.slice(given.length);
+async function nodeHere(typed2, use = "node") {
+  typed2 = typed2.replace(/^\.\/(?=-)/, "");
+  const given = typed2.slice(0, splitNodeId(typed2.replaceAll("\\", "/")).path.length);
+  const symbol = typed2.slice(given.length);
   const repo = findRepo(process.cwd());
-  if (!repo) return typed;
+  if (!repo) return typed2;
   if (isAbsolute2(given)) {
     const inside2 = repoRelative(repo, given);
     if (!inside2) throw new Error(`${given} is not a file of this checkout (${repo.root})`);
@@ -10254,22 +10300,22 @@ async function nodeHere(typed, use = "node") {
   }
   const path = asGit(given);
   const bare = !/[/.]/.test(path);
-  if (!path || bare && use === "node") return typed;
-  typed = path + symbol;
-  if (realPath(".") === repo.root) return typed;
+  if (!path || bare && use === "node") return typed2;
+  typed2 = path + symbol;
+  if (realPath(".") === repo.root) return typed2;
   const inside = asGit(repoRelative(repo, path) ?? "");
-  if (!inside) return typed;
+  if (!inside) return typed2;
   if (/^\.\.?[\\/]/.test(path)) return inside + symbol;
   const hasFile = (file) => bare ? statSync6(file, { throwIfNoEntry: false })?.isFile() : existsSync6(file);
-  if (hasFile(join11(repo.root, path))) return typed;
+  if (hasFile(join11(repo.root, path))) return typed2;
   const { own, peers } = await board();
   const changed = (file) => [own, ...peers.map((peer) => peer.lights)].flat().some((light) => light.path === file);
-  if (changed(path)) return typed;
+  if (changed(path)) return typed2;
   if (bare && use === "show") {
     const edited = (light) => light.path === inside && light.kind === "edit";
-    return own.some(edited) || peers.some((peer) => peer.lights.some(edited)) ? inside + symbol : typed;
+    return own.some(edited) || peers.some((peer) => peer.lights.some(edited)) ? inside + symbol : typed2;
   }
-  return hasFile(path) || changed(inside) ? inside + symbol : typed;
+  return hasFile(path) || changed(inside) ? inside + symbol : typed2;
 }
 function trace(input, output) {
   const file = process.env.COOP_TRACE;
@@ -10772,9 +10818,9 @@ var ADOPT_STATE = {
 var fetchHere = async () => fetchMain(findRepo(process.cwd())?.root ?? ".");
 var afterTheirs = async () => `commit, ${await fetchHere()}, coop restack`;
 async function adopt(args) {
-  const { flags, rest: typed } = parseArgs(args, ["--from"], ["--all", "--drop", "--no-deps", "--json"]);
+  const { flags, rest: typed2 } = parseArgs(args, ["--from"], ["--all", "--drop", "--no-deps", "--json"]);
   const rest = [];
-  for (const path of typed) rest.push(await nodeHere(path, "file"));
+  for (const path of typed2) rest.push(await nodeHere(path, "file"));
   const usage = "usage: coop adopt <file>... --from <user> [--no-deps]  |  coop adopt --all --from <user>  |  coop adopt --drop <file>... | --drop --all";
   if (flags.has("--drop")) {
     if (rest.length === 0 && !flags.has("--all")) throw new Error(usage);
