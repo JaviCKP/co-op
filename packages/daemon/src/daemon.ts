@@ -1591,6 +1591,8 @@ export async function runDaemon(repo: Repo, origin: Origin): Promise<void> {
         if (!endsUntold(key) && told.count > 0 && told.branch === peer.branch && mine.has(path)) {
           addNotice(`trial|${key}|${++trialSeq}`, `coop: ${peer.user}'s checkout on ${peer.branch} no longer has the changes to ${path} that yours conflicted with. That conflict is gone, unless they went to main or are only put aside, on a branch or in a stash: then your branch meets it at the merge.`, false, { tried: { of: `${told.on}|${key}`, state: '' } });
         }
+        // Undone here too, so nobody is told that it ended: made again on both sides, the same conflict is news all the same.
+        if (!mine.has(path) && told.on === own.branch && !own.rebasing) for (const s of sessions.values()) for (const one of [s, ...(s.subagents?.values() ?? [])]) one.heard?.delete(`${told.on}|${key}`);
       }
     }
   };

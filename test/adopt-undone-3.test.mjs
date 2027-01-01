@@ -340,6 +340,51 @@ test('two who both undid their change and made it again at the same moment are t
   assert.equal((await alice.coop('adopt', '--all', '--from', 'bob')).stderr.trim(), `coop: not connected to the relay. ${again}`);
 });
 
+test('a conflict that ended while the change was undone here too is told again when both make theirs again, and one that did not end is not', async (t) => {
+  const w = await setup(t, ['alice', 'bob']);
+  const { alice, bob } = w;
+  const make = ({ name }) => FILES[LIST].replace('third', `thirdOf${name}`);
+  const offBoard = async (dev, other) => {
+    await dev.who(); // as the look at the working tree that follows a command
+    await waitFor(async () => (await other.who()).peers.every((peer) => !peer.lights.length), { what: `${dev.name}'s change off the board` });
+  };
+  const undo = async (dev, other) => {
+    writeFileSync(join(dev.clone, LIST), FILES[LIST]);
+    await offBoard(dev, other);
+  };
+  const redo = async (dev, other) => {
+    writeFileSync(join(dev.clone, LIST), make(dev));
+    let heard = (await dev.hook('PostToolUse', { tool: 'Write', file: LIST, toolInput: { content: make(dev) } })).stdout;
+    await waitFor(async () => (heard += await said(dev)).includes(`would not merge with ${other.name}'s unmerged version`), { what: `${dev.name} to hear of it` });
+  };
+  // Who undid it first was told nothing when the other one's went: there was no conflict left to end.
+  for (const [first, second] of [[bob, alice], [alice, bob], [bob, alice]]) {
+    await Promise.all([redo(alice, bob), redo(bob, alice)]);
+    await undo(first, second);
+    await undo(second, first);
+  }
+
+  // His is not undone while another branch is checked out, or in the middle of a rebase: what he heard of it holds.
+  const g = (...args) => git(bob.clone, ...args);
+  await w.write(bob, NOTE, 'export const note = 2\n');
+  await w.commit(bob);
+  await Promise.all([redo(alice, bob), redo(bob, alice)]);
+  await w.commit(bob);
+  for (const [leave, back] of [
+    [() => g('checkout', '-q', 'main'), () => g('checkout', '-q', 'feat/bob')],
+    [() => assert.rejects(g('rebase', '-q', '--force-rebase', '--exec', 'false', 'main')), () => g('rebase', '--abort')],
+  ]) {
+    await leave();
+    assert.equal(w.read(bob, LIST), FILES[LIST]);
+    await bob.who();
+    await undo(alice, bob);
+    await w.write(alice, LIST, make(alice));
+    await back();
+    assert.equal((await bob.hook('Stop')).json, null);
+    assert.match((await bob.coop('merge-check', LIST)).stdout, /src\/list\.ts with alice's unmerged version: 1 conflict/);
+  }
+});
+
 test('an edit made again after a coop adopt that found nothing to take is a first try: stopped where it conflicts, and at most three times (#639)', async (t) => {
   const w = await setup(t);
   const { alice, bob, carol } = w;

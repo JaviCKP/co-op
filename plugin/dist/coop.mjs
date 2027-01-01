@@ -1413,7 +1413,7 @@ var Relay = class {
 };
 
 // packages/daemon/src/config.ts
-var BUILD = true ? "2.0.8+b30759e286" : "dev";
+var BUILD = true ? "2.0.8+5350f1a6ac" : "dev";
 function env(...names) {
   for (const name of names) {
     const value = process.env[name]?.trim();
@@ -6510,6 +6510,7 @@ ${state2}`;
         if (!endsUntold(key3) && told.count > 0 && told.branch === peer.branch && mine.has(path)) {
           addNotice(`trial|${key3}|${++trialSeq}`, `coop: ${peer.user}'s checkout on ${peer.branch} no longer has the changes to ${path} that yours conflicted with. That conflict is gone, unless they went to main or are only put aside, on a branch or in a stash: then your branch meets it at the merge.`, false, { tried: { of: `${told.on}|${key3}`, state: "" } });
         }
+        if (!mine.has(path) && told.on === own.branch && !own.rebasing) for (const s of sessions.values()) for (const one of [s, ...s.subagents?.values() ?? []]) one.heard?.delete(`${told.on}|${key3}`);
       }
     }
   };
